@@ -21,7 +21,7 @@ from app.database.connection import db_session
 from app.database import models
 from app.services.storage import get_storage
 from app.utils.index_policy import duration_exceeds_limit
-from app.utils.video import probe_duration
+from app.utils.video import probe_video
 from app.workers.queue import enqueue_indexing
 
 router = APIRouter(prefix="/videos", tags=["upload"])
@@ -39,7 +39,7 @@ async def upload_video(
     if suffix not in ALLOWED_VIDEO_EXTENSIONS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type '{suffix}'. Allowed: {sorted(ALLOWED_VIDEO_EXTENSIONS)}",
+            detail=f"Unsupported file type '{suffix or 'none'}'. Upload a video such as MP4, AVI, MOV, MKV or WebM.",
         )
 
     with db_session() as conn:
@@ -61,7 +61,10 @@ async def upload_video(
                     break
                 total += len(chunk)
                 if total > MAX_UPLOAD_BYTES:
-                    raise HTTPException(status_code=413, detail="File too large")
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File is larger than the {MAX_UPLOAD_BYTES / 1024 ** 3:g} GB limit.",
+                    )
                 out.write(chunk)
     except HTTPException:
         if dest_path.exists():
@@ -74,7 +77,19 @@ async def upload_video(
     finally:
         await file.close()
 
-    duration = await run_in_threadpool(probe_duration, str(dest_path))
+    if total == 0:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="The file is empty.")
+
+    info = await run_in_threadpool(probe_video, str(dest_path))
+    if not info.has_video:
+        dest_path.unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400,
+            detail="This file has no readable video stream. It may be damaged, incomplete, or a proprietary DVR format; "
+                   "export it from the recorder as MP4/AVI and try again.",
+        )
+    duration = info.duration
     if duration_exceeds_limit(duration, MAX_DURATION_SEC):
         dest_path.unlink(missing_ok=True)
         raise HTTPException(
@@ -94,6 +109,10 @@ async def upload_video(
             status="queued",
         )
         video_id = video.id
+        models.set_video_metadata(
+            conn, video_id, duration=duration, width=info.width or None, height=info.height or None,
+            playable=info.browser_playable(suffix),
+        )
 
     try:
         enqueue_indexing(video_id)

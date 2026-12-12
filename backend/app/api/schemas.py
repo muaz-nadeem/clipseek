@@ -34,6 +34,14 @@ class VideoStatusResponse(BaseModel):
     indexed_at: datetime | None = None
     progress: float = 0.0
     object_count: int = 0
+    width: int | None = None
+    height: int | None = None
+    grayscale: bool = False
+    playable: bool = True
+    index_seconds: float | None = None
+    # Token-bearing URLs for <video>/<img> elements, which cannot send auth headers.
+    stream_url: str | None = None
+    media_token: str | None = None
 
 
 class VideoListResponse(BaseModel):
@@ -41,35 +49,39 @@ class VideoListResponse(BaseModel):
 
 
 class SearchRequest(BaseModel):
-    query: str = Field(..., min_length=1)
-    top_k: int = Field(5, ge=1, le=50)
-    offset: int = Field(0, ge=0)
+    query: str = Field(..., min_length=1, max_length=500)
     video_id: int | None = None
-    padding_sec: float | None = Field(None, ge=0)
+    top_k: int = Field(12, ge=1, le=50)
     class_names: list[str] | None = None
     min_score: float = Field(SEARCH_MIN_SCORE, ge=0.0, le=1.0)
-    appearance_gap_sec: float = Field(10.0, ge=0.0)
 
 
-class SearchResult(BaseModel):
+class Moment(BaseModel):
     video_id: int
-    track_id: int
-    class_name: str
-    score: float
-    confidence: float
-    match_time: float
     start: float
     end: float
     start_label: str
     end_label: str
-    object_id: int
+    match_time: float
+    score: float
+    relevance: float
+    class_name: str
+    label: str
+    track_ids: list[int]
+    # Normalized [x1, y1, x2, y2] in 0..1 of the matched object at match_time.
     bounding_box: list[float]
+    frame_url: str
     clip_url: str
 
 
 class SearchResponse(BaseModel):
     query: str
-    results: list[SearchResult]
+    interpreted_query: str
+    intent: str
+    answer: str
+    distinct_objects: int
+    time_range: list[float | None]
+    results: list[Moment]
 
 
 class RegisterRequest(BaseModel):

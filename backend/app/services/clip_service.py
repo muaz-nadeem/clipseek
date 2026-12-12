@@ -25,6 +25,9 @@ class ClipService:
     def embed_text(self, text: str) -> np.ndarray:
         return self._get().embed_text(text)
 
+    def embed_texts(self, texts: list[str]) -> np.ndarray:
+        return self._get().embed_texts(texts)
+
     def embed_image(self, image_rgb: Image.Image | np.ndarray) -> np.ndarray:
         return self._get().embed_image(image_rgb)
 

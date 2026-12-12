@@ -30,11 +30,11 @@ def test_old_mp4_cache_is_not_reused_and_export_is_atomic(monkeypatch, export):
     def encode(command, **kwargs):
         assert "libvpx-vp9" in command and "libopus" in command
         assert not (directory / "video3_webm_v1_16.000_23.000.webm").exists()
-        Path(command[-1]).write_bytes(b"encoded")
+        Path(command[-1]).write_bytes(b"encoded" * 400)
     run = Mock(side_effect=encode)
     monkeypatch.setattr(module.subprocess, "run", run)
     path = service.extract_clip(3, 16, 23)
-    assert path.suffix == ".webm" and path.read_bytes() == b"encoded"
+    assert path.suffix == ".webm" and path.read_bytes() == b"encoded" * 400
     assert service.extract_clip(3, 16, 23) == path
     run.assert_called_once()
 

@@ -5,47 +5,51 @@ import * as api from "../../../shared/api/client";
 import { HomePage } from "../pages/WorkspacePage";
 
 vi.mock("../../../shared/api/client", () => ({
+  askVideo: vi.fn(),
   deleteVideo: vi.fn(),
-  fetchClipBlob: vi.fn(),
-  getVideo: vi.fn(),
   listVideos: vi.fn(),
-  searchVideos: vi.fn(),
+  reindexVideo: vi.fn(),
   uploadVideo: vi.fn(),
+  mediaUrl: (path: string | null | undefined) => (path ? `http://api${path}` : undefined),
 }));
 
 vi.mock("../../auth/context/AuthProvider", () => ({
   useAuth: () => ({ email: "tester@example.com", logout: vi.fn() }),
 }));
 
-function video(status: string): api.VideoStatus {
+function video(status: string, extra: Partial<api.VideoStatus> = {}): api.VideoStatus {
   return {
     video_id: 7,
-    filename: "street.mp4",
+    filename: "gate-camera.mp4",
     status,
-    duration: 25,
+    duration: 125,
     error_message: null,
     created_at: "2026-09-27T00:00:00Z",
     indexed_at: null,
     progress: 0.4,
     object_count: 3,
+    stream_url: "/videos/7/stream?token=t",
+    playable: true,
+    ...extra,
   };
 }
 
 function renderPage() {
-  const view = render(
+  return render(
     <MemoryRouter>
       <HomePage />
     </MemoryRouter>,
   );
-  const input = view.container.querySelector('input[type="file"]') as HTMLInputElement;
-  fireEvent.change(input, { target: { files: [new File(["x"], "street.mp4", { type: "video/mp4" })] } });
-  return view;
 }
 
-describe("HomePage upload button", () => {
+function chooseFile(container: HTMLElement, name = "gate-camera.mp4") {
+  const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { files: [new File(["x"], name, { type: "video/mp4" })] } });
+}
+
+describe("Workspace", () => {
   beforeEach(() => {
     vi.mocked(api.listVideos).mockResolvedValue([]);
-    vi.mocked(api.getVideo).mockResolvedValue(video("processing"));
   });
 
   afterEach(() => {
@@ -53,58 +57,57 @@ describe("HomePage upload button", () => {
     vi.clearAllMocks();
   });
 
-  it("shows Uploading during the request, then Indexing while the video processes", async () => {
+  it("uploads immediately with progress and selects the new video", async () => {
     let finishUpload!: (value: { video_id: number; filename: string; status: string }) => void;
-    vi.mocked(api.uploadVideo).mockReturnValue(new Promise((resolve) => (finishUpload = resolve)));
-    renderPage();
+    vi.mocked(api.uploadVideo).mockImplementation((_file, onProgress) => {
+      onProgress?.(0.5);
+      return new Promise((resolve) => (finishUpload = resolve));
+    });
+    const { container } = renderPage();
+    await screen.findByText(/No footage yet/);
+    chooseFile(container);
 
-    fireEvent.click(screen.getByRole("button", { name: "Upload & index" }));
-    expect(await screen.findByRole("button", { name: "Uploading…" })).toBeTruthy();
-
+    expect(await screen.findByText("50%")).toBeTruthy();
     vi.mocked(api.listVideos).mockResolvedValue([video("processing")]);
-    finishUpload({ video_id: 7, filename: "street.mp4", status: "queued" });
-    const button = await screen.findByRole("button", { name: "Indexing…" });
-    expect((button as HTMLButtonElement).disabled).toBe(true);
+    finishUpload({ video_id: 7, filename: "gate-camera.mp4", status: "queued" });
+
+    expect(await screen.findByRole("heading", { name: "gate-camera.mp4" })).toBeTruthy();
+    expect(screen.getAllByText(/Indexing 40%/).length).toBeGreaterThan(0);
+    expect((screen.getByLabelText("Ask about this video") as HTMLInputElement).disabled).toBe(true);
   });
 
-  it("returns to Upload & index once indexing has finished", async () => {
-    vi.mocked(api.uploadVideo).mockResolvedValue({ video_id: 7, filename: "street.mp4", status: "queued" });
-    vi.mocked(api.listVideos).mockResolvedValueOnce([]).mockResolvedValue([video("completed")]);
+  it("rejects files that are not videos without uploading", async () => {
+    const { container } = renderPage();
+    await screen.findByText(/No footage yet/);
+    chooseFile(container, "notes.txt");
+    expect((await screen.findByRole("alert")).textContent).toMatch(/not a supported video/);
+    expect(api.uploadVideo).not.toHaveBeenCalled();
+  });
+
+  it("asks a question and lists only the matching moments", async () => {
+    vi.mocked(api.listVideos).mockResolvedValue([video("completed", { progress: 1 })]);
+    vi.mocked(api.askVideo).mockResolvedValue({
+      query: "when did a white car arrive?",
+      interpreted_query: "a white car arrive",
+      intent: "when",
+      answer: "First at 00:12. 1 matching moment: 00:12.",
+      distinct_objects: 1,
+      time_range: [null, null],
+      results: [{
+        video_id: 7, start: 12, end: 20, start_label: "00:12", end_label: "00:20", match_time: 15,
+        score: 0.3, relevance: 0.9, class_name: "car", label: "car", track_ids: [3],
+        bounding_box: [0.1, 0.2, 0.4, 0.6], frame_url: "/videos/7/frame?t=15", clip_url: "/clips?video_id=7",
+      }],
+    });
     renderPage();
+    const input = await screen.findByLabelText("Ask about this video");
+    await waitFor(() => expect((input as HTMLInputElement).disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "when did a white car arrive?" } });
+    fireEvent.click(screen.getByRole("button", { name: /Ask/ }));
 
-    fireEvent.click(screen.getByRole("button", { name: "Upload & index" }));
-    expect(await screen.findByRole("option", { name: /#7 street\.mp4 \(completed\)/ })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Upload & index" })).toBeTruthy();
-  });
-
-  it("loads saved uploads and searches a selected previous video without uploading again", async () => {
-    vi.mocked(api.listVideos).mockResolvedValue([video("completed")]);
-    vi.mocked(api.searchVideos).mockResolvedValue({ query: "train", results: [] });
-    render(<MemoryRouter><HomePage /></MemoryRouter>);
-    fireEvent.click(await screen.findByRole("button", { name: "Open street.mp4" }));
-    fireEvent.change(screen.getByLabelText("Query"), { target: { value: "train" } });
-    fireEvent.click(screen.getByRole("button", { name: "Find moments" }));
-    await waitFor(() => expect(api.searchVideos).toHaveBeenCalledWith({ query: "train", video_id: 7, top_k: 8, class_names: null }));
-    expect(await screen.findByText("No strong matches found.")).toBeTruthy();
-    expect(api.uploadVideo).not.toHaveBeenCalled();
-  });
-
-  it("filters the persistent library by filename without hiding the search scope", async () => {
-    vi.mocked(api.listVideos).mockResolvedValue([video("completed")]);
-    render(<MemoryRouter><HomePage /></MemoryRouter>);
-    await screen.findByRole("button", { name: "Open street.mp4" });
-    fireEvent.change(screen.getByLabelText("Find a video"), { target: { value: "missing" } });
-    expect(screen.queryByRole("button", { name: "Open street.mp4" })).toBeNull();
-    expect(screen.getByRole("option", { name: /street.mp4/ })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
-    expect(screen.getByRole("button", { name: "Open street.mp4" })).toBeTruthy();
-  });
-
-  it("rejects an unsupported file before starting an upload", () => {
-    render(<MemoryRouter><HomePage /></MemoryRouter>);
-    fireEvent.change(screen.getByLabelText("Choose video"), { target: { files: [new File(["x"], "document.pdf")] } });
-    expect(screen.getByRole("alert").textContent).toContain("Choose an MP4");
-    expect((screen.getByRole("button", { name: "Upload & index" }) as HTMLButtonElement).disabled).toBe(true);
-    expect(api.uploadVideo).not.toHaveBeenCalled();
+    expect(await screen.findByText(/First at 00:12/)).toBeTruthy();
+    expect(api.askVideo).toHaveBeenCalledWith("when did a white car arrive?", 7);
+    expect(screen.getByText("00:12 – 00:20")).toBeTruthy();
+    expect(screen.getByText(/90% match/)).toBeTruthy();
   });
 });

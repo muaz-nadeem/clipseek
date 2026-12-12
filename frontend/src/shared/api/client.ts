@@ -1,29 +1,47 @@
 export type VideoStatus = {
   video_id: number;
   filename: string;
-  status: string;
+  status: "queued" | "processing" | "completed" | "failed" | string;
   duration: number | null;
   error_message: string | null;
   created_at: string;
   indexed_at: string | null;
   progress?: number;
   object_count?: number;
+  width?: number | null;
+  height?: number | null;
+  grayscale?: boolean;
+  playable?: boolean;
+  index_seconds?: number | null;
+  stream_url?: string | null;
+  media_token?: string | null;
 };
 
-export type SearchResult = {
+export type Moment = {
   video_id: number;
-  track_id: number;
-  class_name: string;
-  score: number;
-  confidence: number;
-  match_time: number;
   start: number;
   end: number;
   start_label: string;
   end_label: string;
-  object_id: number;
+  match_time: number;
+  score: number;
+  relevance: number;
+  class_name: string;
+  label: string;
+  track_ids: number[];
   bounding_box: number[];
+  frame_url: string;
   clip_url: string;
+};
+
+export type SearchResponse = {
+  query: string;
+  interpreted_query: string;
+  intent: "find" | "count" | "when" | "yesno" | string;
+  answer: string;
+  distinct_objects: number;
+  time_range: (number | null)[];
+  results: Moment[];
 };
 
 export type TokenResponse = {
@@ -158,18 +176,43 @@ export async function resetPassword(token: string, password: string): Promise<vo
   if (!res.ok) throw new Error(await readError(res));
 }
 
-export async function uploadVideo(file: File): Promise<{ video_id: number; filename: string; status: string }> {
-  const form = new FormData();
-  form.append("file", file);
-  const res = await apiFetch("/videos/upload", { method: "POST", body: form }, false);
-  if (!res.ok) throw new Error(await readError(res));
-  return res.json();
+function sendUpload(file: File, onProgress?: (fraction: number) => void): Promise<XMLHttpRequest> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${getApiUrl()}/videos/upload`);
+    const token = localStorage.getItem("ivs_token");
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress?.(event.loaded / event.total);
+    };
+    xhr.onload = () => resolve(xhr);
+    xhr.onerror = () => reject(new Error("Network error during upload. Check your connection and try again."));
+    xhr.onabort = () => reject(new Error("Upload cancelled."));
+    const form = new FormData();
+    form.append("file", file);
+    xhr.send(form);
+  });
 }
 
-export async function getVideo(videoId: number): Promise<VideoStatus> {
-  const res = await apiFetch(`/videos/${videoId}`, {}, false);
-  if (!res.ok) throw new Error(await readError(res));
-  return res.json();
+function xhrError(xhr: XMLHttpRequest): string {
+  try {
+    const data = JSON.parse(xhr.responseText);
+    if (typeof data.detail === "string") return data.detail;
+  } catch {
+    // fall through
+  }
+  return xhr.status === 413 ? "File is too large." : `Upload failed (${xhr.status || "network error"}).`;
+}
+
+/** Upload with byte-level progress (fetch cannot report upload progress). */
+export async function uploadVideo(
+  file: File,
+  onProgress?: (fraction: number) => void,
+): Promise<{ video_id: number; filename: string; status: string }> {
+  let xhr = await sendUpload(file, onProgress);
+  if (xhr.status === 401 && (await tryRefresh())) xhr = await sendUpload(file, onProgress);
+  if (xhr.status < 200 || xhr.status >= 300) throw new Error(xhrError(xhr));
+  return JSON.parse(xhr.responseText);
 }
 
 export async function listVideos(): Promise<VideoStatus[]> {
@@ -184,24 +227,22 @@ export async function deleteVideo(videoId: number): Promise<void> {
   if (!res.ok) throw new Error(await readError(res));
 }
 
-export async function searchVideos(body: {
-  query: string;
-  video_id?: number | null;
-  top_k?: number;
-  class_names?: string[] | null;
-  min_score?: number;
-}): Promise<{ query: string; results: SearchResult[] }> {
+export async function reindexVideo(videoId: number): Promise<VideoStatus> {
+  const res = await apiFetch(`/videos/${videoId}/index`, { method: "POST" }, false);
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
+export async function askVideo(query: string, videoId: number): Promise<SearchResponse> {
   const res = await apiFetch("/search", {
     method: "POST",
-    body: JSON.stringify(body),
+    body: JSON.stringify({ query, video_id: videoId, top_k: 12 }),
   });
   if (!res.ok) throw new Error(await readError(res));
   return res.json();
 }
 
-export async function fetchClipBlob(clipUrl: string): Promise<string> {
-  const res = await apiFetch(clipUrl, {}, false);
-  if (!res.ok) throw new Error(await readError(res));
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
+/** Absolute URL for token-bearing media paths returned by the API. */
+export function mediaUrl(path: string | null | undefined): string | undefined {
+  return path ? `${getApiUrl()}${path}` : undefined;
 }

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import math
-import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -10,16 +9,8 @@ from pathlib import Path
 from app.config import CLIPS_DIR
 from app.database.connection import db_session
 from app.database import models
-from app.services.storage import get_storage
-from app.utils.video import probe_duration
-
-
-def ffmpeg_executable() -> str:
-    installed = shutil.which("ffmpeg")
-    if installed:
-        return installed
-    from imageio_ffmpeg import get_ffmpeg_exe
-    return get_ffmpeg_exe()
+from app.services.storage import get_storage, playback_path
+from app.utils.video import ffmpeg_executable, probe_duration
 
 
 class ClipService:
@@ -32,6 +23,9 @@ class ClipService:
             if video is None:
                 raise FileNotFoundError(f"Video {video_id} not found")
             source = storage.local_path(video.stored_path, "videos")
+            # Raw DVR streams have no timestamps to seek in; the playback copy does.
+            if playback_path(source).exists():
+                source = playback_path(source)
             if not source.exists():
                 raise FileNotFoundError(f"Video file missing: {source}")
         duration = probe_duration(str(source))
@@ -57,7 +51,7 @@ class ClipService:
                 "-cpu-used", "5", "-row-mt", "1", "-threads", "2",
                 "-c:a", "libopus", str(temporary),
             ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
-            if not temporary.exists() or temporary.stat().st_size == 0:
+            if not temporary.exists() or temporary.stat().st_size < 2048:
                 raise RuntimeError("FFmpeg produced an empty clip")
             temporary.replace(out_path)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:

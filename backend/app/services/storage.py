@@ -21,6 +21,20 @@ from app.config import (
 logger = logging.getLogger(__name__)
 
 
+def playback_path(source: Path) -> Path:
+    """Browser-friendly H.264 copy built for formats browsers cannot play."""
+    return source.with_name(f"{source.stem}_play.mp4")
+
+
+def remove_derived_media(video_id: int, source: Path | None) -> None:
+    """Delete cached clips/frames and the playback copy of a video."""
+    for directory in (CLIPS_DIR, THUMBS_DIR):
+        for path in directory.glob(f"video{video_id}_*"):
+            path.unlink(missing_ok=True)
+    if source is not None:
+        playback_path(source).unlink(missing_ok=True)
+
+
 class MediaStorage:
     def put_bytes(self, key: str, data: bytes) -> str:
         raise NotImplementedError

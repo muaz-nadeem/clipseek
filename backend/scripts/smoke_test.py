@@ -26,8 +26,7 @@ def main() -> None:
             "IVS_REQUIRE_PGVECTOR": "0",
             "IVS_REQUIRE_REDIS": "0",
             "IVS_S3_BUCKET": "",
-            "IVS_INDEX_STRIDE": "1",
-            "IVS_MAX_INDEX_FRAMES": "",
+            "IVS_MOTION_GATING": "0",
             "HF_HUB_OFFLINE": "1",
             "HF_HUB_DISABLE_PROGRESS_BARS": "1",
         })

@@ -2,19 +2,18 @@
 
 **Find the moment, not the filename.**
 
-Clipseek turns uploaded videos into a searchable visual library. Describe an object, color, or scene—such as **“a person wearing a red jacket”**—and jump to a relevant clip without manually scrubbing through the recording.
+Clipseek lets you upload a video (it is tuned for fixed CCTV cameras, but any footage works) and ask questions about it: **“when did a white car arrive?”**, **“how many people walked by after 2:00?”**, **“a person carrying a backpack”**. It answers in a sentence and returns only the matching moments, each playable on its own or back to back.
 
 Built with **React, TypeScript, FastAPI, PostgreSQL, YOLOv8, ByteTrack, and CLIP**. The project combines a full-stack user workflow with a background computer-vision pipeline, semantic retrieval, and on-demand video export.
 
 ## What it delivers
 
-- **Natural-language video search:** compare text queries with indexed object crops and whole-frame scenes.
-- **Account-scoped libraries:** registration, login, refresh tokens, password reset, upload history, and video deletion.
-- **Background indexing:** queued/processing/completed/failed states, progress reporting, and recovery of interrupted local jobs.
-- **Timestamped results:** rank visual matches, suppress nearby repeated appearances, and play clips with five seconds of context on either side.
-- **Flexible infrastructure:** local or S3-compatible storage; a local worker thread or Redis/RQ; pgvector or a PostgreSQL array fallback.
-
-This repository contains the application and tests. A public hosted demo is not currently provided. Sample footage, trained weights, credentials, and uploaded media are excluded from Git.
+- **Questions, not just keywords:** “when…”, “how many…”, “is there…”, plus time filters (“after 1:30”, “between 2 and 5 min”, “in the last 10 minutes”). The answer is a sentence plus the matching moments.
+- **Only the relevant parts:** each result is the time span the matched object was on screen (from tracking), merged when matches overlap. A timeline shows every match; one click plays just that span, or “Play all” plays them back to back.
+- **Fast CCTV indexing:** a motion gate skips idle footage; YOLO runs on OpenVINO on Intel CPUs. On a 4-core laptop CPU, a 4m50s camera clip with ~50 s of activity indexes in about 17–25 s.
+- **Any format:** MP4, MOV, AVI, MKV, WebM, TS, raw `.h264/.h265` DVR exports, up to 4 GB / 3 h. Formats a browser can't play get an H.264 copy automatically.
+- **Edge cases handled:** non-video or truncated files are rejected at upload, variable frame rates and wrong frame-rate headers, burned-in clocks and flicker, night/IR (black-and-white) footage, tiny objects, and deleting a video while it indexes (indexing is cancelled).
+- **Account-scoped libraries:** registration, login, refresh tokens, password reset; media URLs use short-lived per-video tokens.
 
 ## Performance experiment
 
@@ -56,30 +55,26 @@ flowchart TD
     P --> Q[Browser playback]
 ```
 
-### Index once, search repeatedly
+### Index once, ask repeatedly
 
-1. **Upload:** validate type, size, duration, and account limits; save the original; create a queued video record. Defaults are 2 GiB and 10 minutes per video.
-2. **Detect and track:** YOLOv8n detects objects in sampled frames. ByteTrack connects observations across time. Track IDs describe continuity within a video, not real-world identity.
-3. **Reduce repeated work:** a per-track minimum interval and inexpensive appearance/color checks skip redundant crops before CLIP. Whole-frame images provide broader scene context.
-4. **Embed:** CLIP ViT-B/32 produces normalized 512-dimensional vectors in batches. A second, post-inference similarity gate selects entries to store.
-5. **Persist:** store the video ID, track ID, class, confidence, timestamp, frame number, bounding box, and embedding. Original videos remain in file/object storage.
-6. **Retrieve:** encode the query with CLIP and rank stored vectors. Apply account/video/class filters, absolute and relative score thresholds, and temporal grouping.
-7. **Play:** generate a browser-compatible WebM segment around the match with FFmpeg. Cache generated clips locally for reuse.
+1. **Upload:** validate type, size and that the file really contains a decodable video stream; save the original; queue indexing.
+2. **Decode:** FFmpeg decodes, samples (default 4 fps, using real timestamps) and downsizes frames in its own process.
+3. **Motion gate:** background subtraction on a 320 px grayscale copy (~1 ms/frame). YOLO only runs on frames with motion, for 1 s after motion stops, and on a keyframe every 10 s so parked or stationary objects are still indexed. Pixels that are “always moving” (clock overlays, leaves, flicker) are ignored; sudden global changes (IR switching, lights) refresh the scene view.
+4. **Detect and track:** YOLOv8n (OpenVINO on CPU, CUDA when available) and ByteTrack. Each track's on-screen span is stored.
+5. **Embed:** padded object crops and whole frames are letterboxed to a square (so CLIP sees the whole person or scene), deduplicated with cheap hashes, then embedded in batches by CLIP ViT-B/32. A second gate drops near-identical vectors.
+6. **Ask:** the question is parsed into a visual description, an intent (find / when / count / yes-no), object classes and a time range. CLIP scores every vector of the video in NumPy (milliseconds). A match is kept only if it prefers the query over background descriptions *and* over the bare object class (“a person” for “a person in a red jacket”), which rejects best-of-a-bad-lot results. Matches become moments from the track spans.
+7. **Play:** the player streams the original (range requests) and plays only the moment; thumbnails show the matched box. Unplayable formats use the generated H.264 copy, or an on-demand WebM clip as a last resort.
 
 ### Engineering choices
 
 | Choice | Reason and tradeoff |
 | --- | --- |
-| Approximately 5 FPS sampling | Reduces detector calls; brief appearances between samples can be missed. |
-| Separate pre- and post-CLIP filters | The first saves inference work; the second reduces stored repetition. |
-| Object crops plus scene embeddings | Captures object detail and broader context; adds embedding work. |
-| Batched CLIP inference | Amortizes overhead; larger batches require more device memory and benchmarking. |
-| One local indexing job at a time | Limits resource contention and shared-model concurrency; queued videos wait. |
-| pgvector/HNSW with a `REAL[]` fallback | Supports vector retrieval while allowing local use without the extension. |
-| On-demand clip encoding | Avoids precomputing every segment; first playback includes encoding latency. |
-| Strict relevance filtering | Rejects weak matches, potentially excluding some relevant results. |
-
-CUDA is selected automatically when available. Detection outputs move to CPU/NumPy for ByteTrack. `IVS_CLIP_BATCH_SIZE` controls CLIP batching; YOLO currently processes one sampled frame per call.
+| Motion-gated detection | Idle CCTV costs almost nothing; a moving camera simply detects every sampled frame. Very slow movers below the motion threshold are caught by 10 s keyframes. |
+| FFmpeg decode pipe | Decoding, frame dropping and scaling run outside Python; timestamps stay correct for variable-frame-rate exports. |
+| OpenVINO YOLO on CPU | ~2× faster than PyTorch on Intel CPUs; exported once automatically. CLIP stays on PyTorch (OpenVINO was not faster for it here). |
+| Track spans as results | Results cover the whole appearance instead of a fixed ±5 s window; long tracks (e.g. a parked car) are trimmed to the matching observations. |
+| Contrastive relevance filter | Fewer false positives and real “no” answers; some weak true matches can be rejected (tune `IVS_SEARCH_MIN_RELEVANCE`). |
+| In-memory NumPy scoring | No pgvector dependency for search; per-video matrices are cached and invalidated on re-index. |
 
 ## Local setup
 
@@ -184,24 +179,24 @@ Open [localhost:5173](http://127.0.0.1:5173), create an account, upload a video,
 
 ## Key configuration
 
-Defaults live in [`backend/app/config.py`](backend/app/config.py). Restart the API/worker after changing settings.
+Defaults live in [`backend/app/config.py`](backend/app/config.py). Restart the API/worker after changing settings; re-index videos after changing capture settings.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `IVS_INDEX_TARGET_FPS` | `5` | Approximate detection sampling rate |
-| `IVS_INDEX_STRIDE` | Unset | Explicit frame interval; overrides target FPS |
-| `IVS_CLIP_BATCH_SIZE` | `8` | Images per CLIP call |
-| `IVS_TORCH_THREADS` | Up to `4` | CPU inference thread budget |
-| `IVS_EMBED_MIN_GAP_SEC` | `0.5` | Minimum video-time gap between embeddings per track |
-| `IVS_EMBED_HEARTBEAT_SEC` | `2` | Periodically re-embed unchanged appearances |
-| `IVS_SCENE_INTERVAL_SEC` | `2` | Whole-frame interval; `0` disables it |
-| `IVS_CHANGE_THRESHOLD` | `0.90` | Store when similarity to the last stored embedding drops below this |
-| `IVS_MAX_GAP_SEC` | `15` | Store a periodic observation even if similar |
-| `IVS_SEARCH_MIN_SCORE` | `0.23` | Absolute retrieval-score floor |
-| `IVS_SEARCH_SCORE_MARGIN` | `0.04` | Maximum score drop below the best candidate |
-| `IVS_CLIP_PADDING_SEC` | `5` | Playback context on either side of a match |
-
-Batch sizes primarily change throughput and memory use. Sampling and embedding gaps affect what the index captures. Reindex existing videos after changing capture policies. Changing the embedding model also requires compatible query embeddings and rebuilding the stored index.
+| `IVS_INDEX_TARGET_FPS` | `4` | Frames per second decoded for analysis |
+| `IVS_INDEX_MAX_WIDTH` | `1280` | Frames are downscaled to at most this width |
+| `IVS_MOTION_GATING` | `1` | Skip detection on frames without motion |
+| `IVS_MOTION_MIN_AREA` | `0.0015` | Smallest moving blob (fraction of frame) that counts as activity |
+| `IVS_KEYFRAME_INTERVAL_SEC` | `10` | Detect at least this often even without motion |
+| `IVS_YOLO_BACKEND` | `auto` | `auto` uses OpenVINO on CPU when installed; `torch` forces PyTorch |
+| `IVS_YOLO_IMGSZ` / `IVS_YOLO_CONF` | `640` / `0.3` | Detector input size and confidence |
+| `IVS_CLIP_BATCH_SIZE` | `16` | Images per CLIP call |
+| `IVS_MIN_CROP_PX` | `20` | Smaller objects are tracked but not embedded |
+| `IVS_SCENE_INTERVAL_SEC` | `3` | Whole-frame check interval; `0` disables it |
+| `IVS_SEARCH_MIN_RELEVANCE` | `0.55` | How strongly a match must prefer the query over background/class descriptions |
+| `IVS_SEARCH_MIN_SCORE` / `IVS_SEARCH_SCORE_MARGIN` | `0.20` / `0.05` | Raw CLIP floor and maximum drop below the best match |
+| `IVS_CLIP_PADDING_SEC` | `1.5` | Context added on each side of a moment |
+| `IVS_MAX_UPLOAD_BYTES` / `IVS_MAX_DURATION_SEC` | 4 GiB / 3 h | Upload limits |
 
 ## Validation and benchmarking
 
@@ -233,6 +228,7 @@ For inference benchmarking without database writes:
 
 ```sh
 python -m scripts.benchmark_indexing samples/traffic-video.mp4 --output benchmark.json
+python -m scripts.benchmark_indexing samples/traffic-video.mp4 --no-motion-gating   # baseline
 ```
 
 Run the same video/settings three times per environment and compare medians. Record hardware, package versions, video properties, embedded/stored counts, and retrieval quality. Test CLIP batches 8, 16, and 32 independently of FPS changes. Check CUDA with:
@@ -275,14 +271,11 @@ frontend/
 
 ## Limitations and next steps
 
-- Visual similarity scores are not probabilities. Detection, tracking, sampling, and filtering can miss relevant moments.
-- No speech transcription, dedicated OCR, persistent person identification, or explicit temporal-action reasoning is implemented.
-- Models are pretrained; uploaded footage is processed with inference rather than training.
-- Playback windows surround observations, not inferred event boundaries.
-- Generated clip caches may remain after video deletion; account deletion is not exposed in the UI.
-- These benchmarks do not establish production throughput, end-to-end latency, or retrieval accuracy on a labeled evaluation set.
-
-Next experiments: capture per-stage GPU timings, tune CLIP batches, evaluate batched detection, build a labeled retrieval evaluation set, and compare complete upload-to-searchable latency with a remote worker.
+- CLIP matches what things *look like*. It cannot judge actions or motion well (“running” vs “standing”), negation (“without a bag”), audio, text or licence plates.
+- Counts come from object tracking: occlusions can split or merge people, so treat counts as estimates.
+- Colour questions are unreliable on night/IR footage; the answer says so.
+- Very small or distant objects (below `IVS_MIN_CROP_PX`) are tracked but not described.
+- Similarity scores are not probabilities; every answer links to the clip so it can be verified.
 
 ## Credits
 

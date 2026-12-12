@@ -33,9 +33,21 @@ class VideoRecord:
     user_id: int | None = None
     progress: float = 0.0
     object_count: int = 0
+    grayscale: bool = False
+    playable: bool = True
+    width: int | None = None
+    height: int | None = None
+    index_seconds: float | None = None
+
+
+VIDEO_COLUMNS = """id, filename, stored_path, status, duration,
+    error_message, created_at, indexed_at, user_id,
+    COALESCE(progress, 0), COALESCE(object_count, 0),
+    COALESCE(grayscale, FALSE), COALESCE(playable, TRUE), width, height, index_seconds"""
 
 
 def _video_from_row(row: tuple) -> VideoRecord:
+    extra = list(row[11:16]) + [None] * (5 - len(row[11:16]))
     return VideoRecord(
         id=row[0],
         filename=row[1],
@@ -48,6 +60,11 @@ def _video_from_row(row: tuple) -> VideoRecord:
         user_id=row[8] if len(row) > 8 else None,
         progress=float(row[9] or 0) if len(row) > 9 else 0.0,
         object_count=int(row[10] or 0) if len(row) > 10 else 0,
+        grayscale=bool(extra[0]) if extra[0] is not None else False,
+        playable=bool(extra[1]) if extra[1] is not None else True,
+        width=extra[2],
+        height=extra[3],
+        index_seconds=extra[4],
     )
 
 
@@ -103,12 +120,10 @@ def create_video(
 ) -> VideoRecord:
     with conn.cursor() as cur:
         cur.execute(
-            """
+            f"""
             INSERT INTO videos (filename, stored_path, status, user_id)
             VALUES (%s, %s, %s, %s)
-            RETURNING id, filename, stored_path, status, duration,
-                      error_message, created_at, indexed_at, user_id,
-                      COALESCE(progress, 0), COALESCE(object_count, 0)
+            RETURNING {VIDEO_COLUMNS}
             """,
             (filename, stored_path, status, user_id),
         )
@@ -119,10 +134,8 @@ def create_video(
 def get_video(conn: psycopg.Connection, video_id: int) -> VideoRecord | None:
     with conn.cursor() as cur:
         cur.execute(
-            """
-            SELECT id, filename, stored_path, status, duration,
-                   error_message, created_at, indexed_at, user_id,
-                   COALESCE(progress, 0), COALESCE(object_count, 0)
+            f"""
+            SELECT {VIDEO_COLUMNS}
             FROM videos
             WHERE id = %s
             """,
@@ -141,10 +154,8 @@ def list_videos(
     with conn.cursor() as cur:
         if user_id is None:
             cur.execute(
-                """
-                SELECT id, filename, stored_path, status, duration,
-                       error_message, created_at, indexed_at, user_id,
-                       COALESCE(progress, 0), COALESCE(object_count, 0)
+                f"""
+                SELECT {VIDEO_COLUMNS}
                 FROM videos
                 ORDER BY id DESC
                 LIMIT %s
@@ -153,10 +164,8 @@ def list_videos(
             )
         else:
             cur.execute(
-                """
-                SELECT id, filename, stored_path, status, duration,
-                       error_message, created_at, indexed_at, user_id,
-                       COALESCE(progress, 0), COALESCE(object_count, 0)
+                f"""
+                SELECT {VIDEO_COLUMNS}
                 FROM videos
                 WHERE user_id = %s
                 ORDER BY id DESC
@@ -346,125 +355,138 @@ def update_password(conn: psycopg.Connection, user_id: int, password_hash: str) 
         )
 
 
+def set_video_metadata(
+    conn: psycopg.Connection,
+    video_id: int,
+    *,
+    duration: float | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    playable: bool | None = None,
+    grayscale: bool | None = None,
+    index_seconds: float | None = None,
+) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            UPDATE videos SET
+                duration = COALESCE(%s, duration),
+                width = COALESCE(%s, width),
+                height = COALESCE(%s, height),
+                playable = COALESCE(%s, playable),
+                grayscale = COALESCE(%s, grayscale),
+                index_seconds = COALESCE(%s, index_seconds)
+            WHERE id = %s
+            """,
+            (duration, width, height, playable, grayscale, index_seconds, video_id),
+        )
+
+
+def get_video_status(conn: psycopg.Connection, video_id: int) -> str | None:
+    with conn.cursor() as cur:
+        cur.execute("SELECT status FROM videos WHERE id = %s", (video_id,))
+        row = cur.fetchone()
+    return row[0] if row else None
+
+
 def delete_objects_for_video(conn: psycopg.Connection, video_id: int) -> None:
     with conn.cursor() as cur:
         cur.execute("DELETE FROM objects WHERE video_id = %s", (video_id,))
+        cur.execute("DELETE FROM tracks WHERE video_id = %s", (video_id,))
 
 
-def insert_object(
-    conn: psycopg.Connection,
-    *,
-    video_id: int,
-    track_id: int,
-    class_name: str,
-    confidence: float,
-    timestamp: float,
-    frame_number: int,
-    bounding_box: list[float],
-    embedding: np.ndarray,
-) -> int:
-    emb = embedding.astype(np.float32)
+def _embedding_param(embedding: np.ndarray) -> Any:
+    emb = np.asarray(embedding, dtype=np.float32)
     if uses_pgvector():
         from pgvector.psycopg import Vector
 
-        emb_param: Any = Vector(emb.tolist())
-    else:
-        emb_param = emb.tolist()
+        return Vector(emb.tolist())
+    return emb.tolist()
 
+
+def insert_objects(conn: psycopg.Connection, video_id: int, rows: list[dict]) -> None:
+    """Bulk insert; each row has track_id, class_name, confidence, timestamp,
+    frame_number, bounding_box (normalized 0-1) and embedding."""
+    if not rows:
+        return
     with conn.cursor() as cur:
-        cur.execute(
+        cur.executemany(
             """
             INSERT INTO objects (
                 video_id, track_id, class_name, confidence,
                 timestamp, frame_number, bounding_box, embedding
             )
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            RETURNING id
             """,
-            (
-                video_id,
-                track_id,
-                class_name,
-                confidence,
-                timestamp,
-                frame_number,
-                bounding_box,
-                emb_param,
-            ),
+            [
+                (
+                    video_id, row["track_id"], row["class_name"], row["confidence"],
+                    row["timestamp"], row["frame_number"], row["bounding_box"],
+                    _embedding_param(row["embedding"]),
+                )
+                for row in rows
+            ],
         )
-        return int(cur.fetchone()[0])
 
 
-def search_objects_by_embedding(
-    conn: psycopg.Connection,
-    query_embedding: np.ndarray,
-    *,
-    top_k: int = 20,
-    video_id: int | None = None,
-    class_names: list[str] | None = None,
-    user_id: int | None = None,
-) -> list[dict[str, Any]]:
-    emb = query_embedding.astype(np.float32)
-    filters = []
-    params: list[Any] = []
+def insert_object(conn: psycopg.Connection, *, video_id: int, embedding: np.ndarray, **row: Any) -> None:
+    insert_objects(conn, video_id, [{**row, "embedding": embedding}])
 
-    if uses_pgvector():
-        from pgvector.psycopg import Vector
 
-        query_param: Any = Vector(emb.tolist())
-        score_expr = "1 - (embedding <=> %s)"
-        order_expr = "embedding <=> %s"
-    else:
-        query_param = emb.tolist()
-        score_expr = "cosine_similarity(embedding, %s::real[])"
-        order_expr = "cosine_similarity(embedding, %s::real[]) DESC"
-
-    # score param, then optional filters, then order param, then limit
-    select_sql = f"""
-        SELECT
-            o.id, o.video_id, o.track_id, o.class_name, o.confidence,
-            o.timestamp, o.frame_number, o.bounding_box,
-            {score_expr} AS similarity
-        FROM objects o
-        JOIN videos v ON v.id = o.video_id
-    """
-    params.append(query_param)
-
-    if video_id is not None:
-        filters.append("o.video_id = %s")
-        params.append(video_id)
-    if class_names:
-        filters.append("o.class_name = ANY(%s)")
-        params.append(class_names)
-    if user_id is not None:
-        filters.append("v.user_id = %s")
-        params.append(user_id)
-
-    where_sql = (" WHERE " + " AND ".join(filters)) if filters else ""
-    if uses_pgvector():
-        order_sql = f" ORDER BY {order_expr} LIMIT %s"
-        params.extend([query_param, top_k])
-    else:
-        order_sql = f" ORDER BY {order_expr} LIMIT %s"
-        params.extend([query_param, top_k])
-
+def insert_tracks(conn: psycopg.Connection, video_id: int, tracks: list[dict]) -> None:
+    if not tracks:
+        return
     with conn.cursor() as cur:
-        cur.execute(select_sql + where_sql + order_sql, params)
-        rows = cur.fetchall()
-
-    results = []
-    for row in rows:
-        results.append(
-            {
-                "object_id": row[0],
-                "video_id": row[1],
-                "track_id": row[2],
-                "class_name": row[3],
-                "confidence": float(row[4]),
-                "timestamp": float(row[5]),
-                "frame_number": int(row[6]),
-                "bounding_box": list(row[7]),
-                "score": float(row[8]),
-            }
+        cur.executemany(
+            """
+            INSERT INTO tracks (video_id, track_id, class_name, start_time, end_time, max_confidence)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (video_id, track_id) DO UPDATE SET
+                class_name = EXCLUDED.class_name,
+                start_time = LEAST(tracks.start_time, EXCLUDED.start_time),
+                end_time = GREATEST(tracks.end_time, EXCLUDED.end_time),
+                max_confidence = GREATEST(tracks.max_confidence, EXCLUDED.max_confidence)
+            """,
+            [
+                (video_id, t["track_id"], t["class_name"], t["start_time"], t["end_time"], t["max_confidence"])
+                for t in tracks
+            ],
         )
-    return results
+
+
+def get_tracks(conn: psycopg.Connection, video_id: int) -> dict[int, tuple[float, float, str]]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT track_id, start_time, end_time, class_name FROM tracks WHERE video_id = %s",
+            (video_id,),
+        )
+        return {int(r[0]): (float(r[1]), float(r[2]), r[3]) for r in cur.fetchall()}
+
+
+def load_video_embeddings(conn: psycopg.Connection, video_id: int) -> dict[str, np.ndarray]:
+    """All stored vectors of one video as NumPy arrays, for in-process scoring."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, track_id, class_name, confidence, timestamp, bounding_box, embedding
+            FROM objects WHERE video_id = %s ORDER BY timestamp
+            """,
+            (video_id,),
+        )
+        rows = cur.fetchall()
+    if not rows:
+        return {
+            "object_id": np.empty(0, dtype=np.int64), "track_id": np.empty(0, dtype=np.int64),
+            "class_name": np.empty(0, dtype=object), "confidence": np.empty(0, dtype=np.float32),
+            "timestamp": np.empty(0, dtype=np.float64), "bbox": np.empty((0, 4), dtype=np.float32),
+            "embedding": np.empty((0, 512), dtype=np.float32),
+        }
+    return {
+        "object_id": np.array([r[0] for r in rows], dtype=np.int64),
+        "track_id": np.array([r[1] for r in rows], dtype=np.int64),
+        "class_name": np.array([r[2] for r in rows], dtype=object),
+        "confidence": np.array([r[3] for r in rows], dtype=np.float32),
+        "timestamp": np.array([r[4] for r in rows], dtype=np.float64),
+        "bbox": np.array([list(r[5]) for r in rows], dtype=np.float32),
+        "embedding": np.array([np.asarray(r[6], dtype=np.float32) for r in rows], dtype=np.float32),
+    }

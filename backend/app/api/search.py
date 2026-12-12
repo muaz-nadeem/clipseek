@@ -1,51 +1,59 @@
-"""Search endpoint — FastAPI only orchestrates; ML lives in services."""
+"""Ask a question about indexed footage."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.concurrency import run_in_threadpool
 
 from app.api.deps import get_current_user
-from app.api.schemas import SearchRequest, SearchResponse, SearchResult
+from app.api.schemas import Moment, SearchRequest, SearchResponse
 from app.database import models
+from app.services.auth_service import create_media_token
 from app.services.search_service import search_service
+from app.utils.video import format_timestamp
 
 router = APIRouter(tags=["search"])
 
 
 @router.post("/search", response_model=SearchResponse)
-def search(
+async def search(
     body: SearchRequest,
     user: models.UserRecord = Depends(get_current_user),
 ) -> SearchResponse:
-    hits = search_service.search(
-        body.query,
-        top_k=body.top_k,
-        offset=body.offset,
-        video_id=body.video_id,
-        padding_sec=body.padding_sec,
-        class_names=body.class_names,
-        min_score=body.min_score,
-        appearance_gap_sec=body.appearance_gap_sec,
-        user_id=user.id,
-    )
+    if not body.query.strip():
+        raise HTTPException(status_code=422, detail="Ask a question or describe what to find")
+    try:
+        result = await run_in_threadpool(
+            search_service.search, body.query, user_id=user.id, video_id=body.video_id,
+            top_k=body.top_k, min_score=body.min_score, class_names=body.class_names,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    tokens: dict[int, str] = {}
+
+    def token_for(video_id: int) -> str:
+        if video_id not in tokens:
+            tokens[video_id] = create_media_token(user_id=user.id, video_id=video_id)
+        return tokens[video_id]
+
     return SearchResponse(
-        query=body.query,
+        query=result.query,
+        interpreted_query=result.interpreted,
+        intent=result.intent,
+        answer=result.answer,
+        distinct_objects=result.distinct_objects,
+        time_range=list(result.time_range),
         results=[
-            SearchResult(
-                video_id=h.video_id,
-                track_id=h.track_id,
-                class_name=h.class_name,
-                score=h.score,
-                confidence=h.confidence,
-                match_time=h.match_time,
-                start=h.start,
-                end=h.end,
-                start_label=h.start_label,
-                end_label=h.end_label,
-                object_id=h.object_id,
-                bounding_box=h.bounding_box,
-                clip_url=h.clip_url,
+            Moment(
+                video_id=m.video_id, start=m.start, end=m.end,
+                start_label=format_timestamp(m.start), end_label=format_timestamp(m.end),
+                match_time=m.match_time, score=m.score, relevance=m.relevance,
+                class_name=m.class_name, label=m.label, track_ids=m.track_ids,
+                bounding_box=m.bounding_box,
+                frame_url=f"/videos/{m.video_id}/frame?t={m.match_time:.2f}&token={token_for(m.video_id)}",
+                clip_url=f"/clips?video_id={m.video_id}&start={m.start:.3f}&end={m.end:.3f}&token={token_for(m.video_id)}",
             )
-            for h in hits
+            for m in result.moments
         ],
     )

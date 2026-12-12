@@ -22,3 +22,22 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
     used            BOOLEAN NOT NULL DEFAULT FALSE,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Video metadata used by search and playback.
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS grayscale BOOLEAN DEFAULT FALSE;
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS playable BOOLEAN DEFAULT TRUE;
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS width INTEGER;
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS height INTEGER;
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS index_seconds REAL;
+
+-- One row per tracked object: when it was on screen. Search returns these spans as
+-- the relevant moments instead of fixed windows around a single sampled frame.
+CREATE TABLE IF NOT EXISTS tracks (
+    video_id        BIGINT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+    track_id        INTEGER NOT NULL,
+    class_name      TEXT NOT NULL,
+    start_time      DOUBLE PRECISION NOT NULL,
+    end_time        DOUBLE PRECISION NOT NULL,
+    max_confidence  REAL NOT NULL,
+    PRIMARY KEY (video_id, track_id)
+);

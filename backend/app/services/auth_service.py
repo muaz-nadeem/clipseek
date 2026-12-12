@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from jose import JWTError, jwt
 
-from app.config import JWT_ALGORITHM, JWT_EXPIRE_MINUTES, JWT_REFRESH_DAYS, JWT_SECRET
+from app.config import JWT_ALGORITHM, JWT_EXPIRE_MINUTES, JWT_REFRESH_DAYS, JWT_SECRET, MEDIA_TOKEN_HOURS
 
 
 def hash_password(password: str) -> str:
@@ -73,3 +73,20 @@ def user_id_from_token(token: str) -> int:
 
 def refresh_expiry() -> datetime:
     return datetime.now(timezone.utc) + timedelta(days=JWT_REFRESH_DAYS)
+
+
+def create_media_token(*, user_id: int, video_id: int) -> str:
+    """Short-lived token scoped to one video, for <video>/<img> URLs that cannot send headers."""
+    expire = datetime.now(timezone.utc) + timedelta(hours=MEDIA_TOKEN_HOURS)
+    payload = {"sub": str(user_id), "vid": int(video_id), "exp": expire, "typ": "media"}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def media_token_user(token: str, video_id: int) -> int:
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        if payload.get("typ") != "media" or int(payload.get("vid", -1)) != int(video_id):
+            raise AuthError("Invalid media token")
+        return int(payload["sub"])
+    except (JWTError, KeyError, ValueError, TypeError) as exc:
+        raise AuthError("Invalid media token") from exc
